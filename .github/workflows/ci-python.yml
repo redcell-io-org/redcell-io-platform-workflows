@@ -31,4 +31,8 @@ jobs:
         with:
           python-version: ${{ inputs.python-version }}
       - name: Run tests
-        run: ${{ inputs.test-command }}
+        # test-command is a trusted, caller-supplied command, not external
+        # untrusted input, but still routed through env: rather than inline.
+        env:
+          TEST_COMMAND: ${{ inputs.test-command }}
+        run: bash -c "$TEST_COMMAND"

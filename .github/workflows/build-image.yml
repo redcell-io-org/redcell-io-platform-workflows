@@ -48,4 +48,7 @@ jobs:
           sbom: true
       - uses: sigstore/cosign-installer@v3
       - name: Sign image by digest
-        run: cosign sign --yes "${{ inputs.image-name }}@${{ steps.push.outputs.digest }}"
+        env:
+          IMAGE_NAME: ${{ inputs.image-name }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: cosign sign --yes "${IMAGE_NAME}@${DIGEST}"

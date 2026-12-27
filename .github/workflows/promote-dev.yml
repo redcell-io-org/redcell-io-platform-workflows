@@ -64,6 +64,10 @@ jobs:
           git config user.email "promote-bot@users.noreply.github.com"
           git checkout -b "$branch"
           git add -A
+          if git diff --cached --quiet; then
+            echo "digest already promoted, nothing to do"
+            exit 0
+          fi
           git commit -m "promote ${SERVICE} to ${ENVIRONMENT}: ${DIGEST}"
           git push origin "$branch"
           body="Source commit: ${SOURCE_SHA}"$'\n'"Workflow run: ${RUN_URL}"
