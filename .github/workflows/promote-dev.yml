@@ -1,0 +1,74 @@
+# Promotion by pull request: update the image digest in the GitOps repo.
+# Needs a secret GITOPS_TOKEN (a fine-grained token or GitHub App token with
+# contents + pull-requests write on the gitops repo).
+name: promote-dev
+
+on:
+  workflow_call:
+    inputs:
+      service:
+        type: string
+        required: true
+      image-name:
+        type: string
+        required: true
+      digest:
+        type: string
+        required: true
+      gitops-repo:
+        type: string
+        required: true          # e.g. my-org/gitops-repo
+      environment:
+        type: string
+        default: "dev"
+    secrets:
+      GITOPS_TOKEN:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.gitops-repo }}
+          token: ${{ secrets.GITOPS_TOKEN }}
+      - name: Check kustomize is available
+        # Fails clearly if the runner image ever drops the bundled CLI (D-007),
+        # instead of the next step failing with a confusing "command not found".
+        run: kustomize version
+      - name: Set image digest
+        working-directory: services/${{ inputs.service }}/overlays/${{ inputs.environment }}
+        env:
+          IMAGE_NAME: ${{ inputs.image-name }}
+          DIGEST: ${{ inputs.digest }}
+        run: |
+          kustomize edit set image "app=${IMAGE_NAME}@${DIGEST}"
+      - name: Open pull request
+        env:
+          GH_TOKEN: ${{ secrets.GITOPS_TOKEN }}
+          SERVICE: ${{ inputs.service }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          DIGEST: ${{ inputs.digest }}
+          # In a reusable workflow, github.sha, github.server_url, github.repository
+          # and github.run_id refer to the caller's run, not this repo's.
+          SOURCE_SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          branch="promote/${SERVICE}-${ENVIRONMENT}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          git config user.name  "promote-bot"
+          git config user.email "promote-bot@users.noreply.github.com"
+          git checkout -b "$branch"
+          git add -A
+          git commit -m "promote ${SERVICE} to ${ENVIRONMENT}: ${DIGEST}"
+          git push origin "$branch"
+          body="Source commit: ${SOURCE_SHA}"$'\n'"Workflow run: ${RUN_URL}"
+          gh pr create \
+            --base main \
+            --head "$branch" \
+            --title "promote ${SERVICE} to ${ENVIRONMENT}: ${DIGEST}" \
+            --body "$body"
