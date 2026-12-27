@@ -32,6 +32,11 @@ jobs:
   promote:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # Queue promotions for the same service and environment instead of
+    # letting two runs race to edit the same overlay file concurrently.
+    concurrency:
+      group: promote-${{ inputs.service }}-${{ inputs.environment }}
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
         with:

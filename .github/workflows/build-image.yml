@@ -6,7 +6,7 @@ on:
     inputs:
       image-name:
         type: string
-        required: true          # e.g. ghcr.io/<org>/demo-service
+        required: true          # e.g. ghcr.io/redcell-io-org/redcell-io-demo-service
       runs-on:
         type: string
         default: "ubuntu-latest"
