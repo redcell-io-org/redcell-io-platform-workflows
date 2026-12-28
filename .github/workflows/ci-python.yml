@@ -13,12 +13,22 @@ on:
       test-command:
         type: string
         default: "python -m unittest discover -s tests -v"
+      requirements-file:
+        type: string
+        default: ""
+      lint-command:
+        type: string
+        default: ""
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  # inputs.python-version is included because, inside a called workflow,
+  # github.workflow is the caller's name: without it, a matrix of Python
+  # versions in the same caller would share one group and cancel each
+  # other (D-012).
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ inputs.python-version }}
   cancel-in-progress: true
 
 jobs:
@@ -30,6 +40,23 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ inputs.python-version }}
+          # setup-python only enables its cache when this is non-empty, so
+          # callers that don't set requirements-file get no cache step and
+          # no error (verified in actions/setup-python's source).
+          cache: ${{ inputs.requirements-file != '' && 'pip' || '' }}
+          cache-dependency-path: ${{ inputs.requirements-file }}
+      - name: Install dependencies
+        if: inputs.requirements-file != ''
+        env:
+          REQUIREMENTS_FILE: ${{ inputs.requirements-file }}
+        run: pip install -r "$REQUIREMENTS_FILE"
+      - name: Lint
+        if: inputs.lint-command != ''
+        # lint-command is a trusted, caller-supplied command, routed
+        # through env: like the test step below.
+        env:
+          LINT_COMMAND: ${{ inputs.lint-command }}
+        run: bash -c "$LINT_COMMAND"
       - name: Run tests
         # test-command is a trusted, caller-supplied command, not external
         # untrusted input, but still routed through env: rather than inline.

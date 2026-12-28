@@ -21,10 +21,19 @@ Runs the test suite for a Python service.
 - `python-version` (default `3.12`)
 - `runs-on` (default `ubuntu-latest`)
 - `test-command` (default `python -m unittest discover -s tests -v`)
+- `requirements-file` (default `""`) — when set, dependencies are installed
+  from this file and `setup-python`'s pip cache is keyed on it. When empty,
+  there is no install step and no cache, so callers that don't set it are
+  unaffected.
+- `lint-command` (default `""`) — when set, this command runs before the
+  tests. When empty, the lint step is skipped.
 
 **Secrets:** none.
 
 **Outputs:** none.
+
+A caller pinning `@v1` and passing only `python-version` behaves exactly as
+before `v1.1`; the new inputs are additive and default to off.
 
 ## `build-image.yml`
 
@@ -65,3 +74,12 @@ for one service and environment.
 - scope: exactly one file, the target overlay's `kustomization.yaml`
 
 A human reviews and merges that pull request; this workflow never merges.
+
+## `self-test.yml`
+
+Runs on every pull request and on push to `main` in this repo only (it is
+not a reusable workflow). It parses every workflow file under
+`.github/workflows/` with PyYAML, then runs
+[`actionlint`](https://github.com/rhysd/actionlint) (downloaded pinned, with
+its checksum verified) against them. The job is named `actionlint`, so it
+can be required as a status check on this repo's own pull requests.
