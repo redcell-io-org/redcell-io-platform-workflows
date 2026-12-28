@@ -55,6 +55,7 @@ jobs:
           curl -sSLO "$url"
           echo "${ACTIONLINT_SHA256}  ${archive}" | sha256sum -c -
           tar -xzf "$archive" actionlint
+          chmod +x actionlint
           rm "$archive"
 
       - name: Run actionlint
