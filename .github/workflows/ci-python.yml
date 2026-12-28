@@ -1,0 +1,38 @@
+# Golden-path CI for Python services. Teams call this; they do not copy it.
+name: ci-python
+
+on:
+  workflow_call:
+    inputs:
+      python-version:
+        type: string
+        default: "3.12"
+      runs-on:
+        type: string
+        default: "ubuntu-latest"   # switch to your ARC runner set label later
+      test-command:
+        type: string
+        default: "python -m unittest discover -s tests -v"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python-version }}
+      - name: Run tests
+        # test-command is a trusted, caller-supplied command, not external
+        # untrusted input, but still routed through env: rather than inline.
+        env:
+          TEST_COMMAND: ${{ inputs.test-command }}
+        run: bash -c "$TEST_COMMAND"
