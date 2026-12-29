@@ -51,6 +51,10 @@ and reports the digest.
   the full commit SHA for people to read, but every deployment should refer
   to it by digest.
 
+**Gate 1 — verify right after signing.** As soon as the image is signed,
+this workflow runs `cosign verify` against it with the policy below, so a
+signing or configuration fault is caught immediately, in the same run.
+
 ## `promote-dev.yml`
 
 Opens a pull request against a GitOps repository that sets the image digest
@@ -67,6 +71,23 @@ for one service and environment.
 - `GITOPS_TOKEN` (required) — a token with contents and pull-requests write
   access on the target GitOps repo, scoped to that repo only.
 
+**Permissions the caller must grant this job:** `contents: read` and
+`packages: read`. `packages: read` lets the job log in to GHCR (with the
+run's own `GITHUB_TOKEN`, not `GITOPS_TOKEN`) to verify the image's
+signature, which works even on a brand-new service whose package is still
+private.
+
+**Gate 2 — verify before any gitops edit.** Before touching the gitops
+repository, this workflow installs cosign and runs `cosign verify` against
+`image-name@digest` with the policy below. If verification fails, nothing
+is pushed and no pull request is opened.
+
+**Onboarding check.** After checking out the gitops repository, if
+`services/<service>/overlays/<environment>` does not exist, the workflow
+fails clearly instead of creating anything, with an error naming the
+missing overlay and pointing at
+`docs/runbooks/onboard-service.md` in `redcell-io-gitops`.
+
 **Outputs:** none. The result is a pull request:
 - branch: `promote/<service>-<environment>-<run id>-<run attempt>`
 - title: `promote <service> to <environment>: <digest>`
@@ -74,6 +95,41 @@ for one service and environment.
 - scope: exactly one file, the target overlay's `kustomization.yaml`
 
 A human reviews and merges that pull request; this workflow never merges.
+
+## The image verification policy (D-014)
+
+`build-image.yml` (gate 1) and `promote-dev.yml` (gate 2) both run the same
+`cosign verify` policy, written directly in each workflow (never taken from
+a caller input, so a caller can't weaken it):
+
+- issuer: `https://token.actions.githubusercontent.com`
+- signer identity (anchored regexp):
+  `^https://github\.com/redcell-io-org/redcell-io-platform-workflows/\.github/workflows/build-image\.yml@refs/tags/v[0-9]+(\.[0-9]+)*$`
+- caller repository: `redcell-io-org/<repo>`, derived from the image name
+  `ghcr.io/redcell-io-org/<repo>`
+
+This proves the image was built by this shared build workflow, at a
+released tag, for that specific service. The same policy also runs as gate
+3, inside `redcell-io-gitops`'s `validate.yml`. Details:
+`docs/supply-chain-design.md` in the coordination repo.
+
+## Pinning
+
+Every third-party action (`actions/checkout`, `actions/setup-python`,
+`docker/setup-buildx-action`, `docker/login-action`,
+`docker/build-push-action`, `sigstore/cosign-installer`) is pinned to a
+40-character commit SHA, resolved from that action's current major release
+in its official repository, with a `# vX.Y.Z` comment for people to read.
+`cosign` itself is pinned through the installer's `cosign-release` input.
+This repo's own workflows are versioned with immutable tags (`v1`, `v1.1`,
+`v1.2`, ...) instead, protected by the `release-tags` ruleset (D-013).
+
+## Dependabot
+
+`.github/dependabot.yml` checks the `github-actions` ecosystem weekly and
+opens one grouped pull request for all updated actions. Its PRs follow this
+repo's normal ruleset (one approval from someone other than the last
+pusher).
 
 ## `self-test.yml`
 

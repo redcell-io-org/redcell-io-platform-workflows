@@ -32,16 +32,64 @@ jobs:
   promote:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # Caller must grant packages: read too, so this job can log in to GHCR
+    # to verify the image's signature (gate 2) even on a brand-new, still
+    # private package.
+    permissions:
+      contents: read
+      packages: read
     # Queue promotions for the same service and environment instead of
     # letting two runs race to edit the same overlay file concurrently.
     concurrency:
       group: promote-${{ inputs.service }}-${{ inputs.environment }}
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@v4
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: 'v3.1.7'
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Verify signature (gate 2 - before any gitops edit)
+        # Policy constants (D-014). These must read identically in
+        # build-image.yml, promote-dev.yml and gitops' validate.yml, and are
+        # never taken from a caller input, so a caller cannot weaken them.
+        # On failure, no gitops checkout, no push and no PR happen below.
+        env:
+          IMAGE_NAME: ${{ inputs.image-name }}
+          DIGEST: ${{ inputs.digest }}
+          COSIGN_OIDC_ISSUER: https://token.actions.githubusercontent.com
+          COSIGN_IDENTITY_REGEXP: '^https://github\.com/redcell-io-org/redcell-io-platform-workflows/\.github/workflows/build-image\.yml@refs/tags/v[0-9]+(\.[0-9]+)*$'
+        run: |
+          set -euo pipefail
+          if [[ "$IMAGE_NAME" =~ ^ghcr\.io/redcell-io-org/([A-Za-z0-9_.-]+)$ ]]; then
+            repo="redcell-io-org/${BASH_REMATCH[1]}"
+          else
+            echo "::error::image name '${IMAGE_NAME}' does not match ghcr.io/redcell-io-org/<repo>; cannot derive the expected caller repository"
+            exit 1
+          fi
+          cosign verify \
+            --certificate-oidc-issuer "$COSIGN_OIDC_ISSUER" \
+            --certificate-identity-regexp "$COSIGN_IDENTITY_REGEXP" \
+            --certificate-github-workflow-repository "$repo" \
+            "${IMAGE_NAME}@${DIGEST}"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ inputs.gitops-repo }}
           token: ${{ secrets.GITOPS_TOKEN }}
+      - name: Check the service is onboarded
+        env:
+          SERVICE: ${{ inputs.service }}
+          ENVIRONMENT: ${{ inputs.environment }}
+        run: |
+          set -euo pipefail
+          overlay="services/${SERVICE}/overlays/${ENVIRONMENT}"
+          if [ ! -d "$overlay" ]; then
+            echo "::error::overlay ${overlay} not found: onboard the service in redcell-io-gitops first (docs/runbooks/onboard-service.md)"
+            exit 1
+          fi
       - name: Check kustomize is available
         # Fails clearly if the runner image ever drops the bundled CLI (D-007),
         # instead of the next step failing with a confusing "command not found".
