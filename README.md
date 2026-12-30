@@ -4,14 +4,25 @@ Reusable GitHub Actions workflows (`workflow_call`) shared by services in this
 organization. Each one does one job in the path from a merged commit to a
 running deployment: test, build and sign, promote.
 
-Callers pin a released tag, for example:
+Callers pin a released tag, for example (pin a **release tag**, not a branch or a commit SHA: v1.2's signature checks only accept images built while calling a `v*` release tag):
 
 ```yaml
-uses: redcell-io-org/redcell-io-platform-workflows/.github/workflows/ci-python.yml@v1
+uses: redcell-io-org/redcell-io-platform-workflows/.github/workflows/ci-python.yml@v1.2
 ```
 
-A released tag (`v1`, `v2`, ...) is never moved. A change to a workflow ships
-as a new tag, so callers only pick up changes by bumping the tag they pin.
+A released tag (`v1`, `v1.1`, `v1.2`, ...) is never moved or deleted (enforced by
+a tag ruleset). A change to a workflow ships as a new tag, so callers only
+pick up changes by bumping the tag they pin.
+
+## Releases
+
+| Tag | Adds | Caller changes needed |
+|---|---|---|
+| `v1` | `ci-python`, `build-image` (build, push, keyless sign, SBOM and provenance), `promote-dev` | — |
+| `v1.1` | `ci-python`: optional `requirements-file` (pip cache) and `lint-command`; concurrency per Python version; this repo's `self-test` | none (new inputs default to off) |
+| `v1.2` | image signature verification after signing (gate 1) and before promotion (gate 2); third-party actions pinned to commit SHAs; cosign version pinned; Dependabot | grant `packages: read` to the job calling `promote-dev.yml`; `image-name` must be `ghcr.io/redcell-io-org/<your repo>`; call by release tag |
+
+Use the latest release (`v1.2`) for new services.
 
 ## `ci-python.yml`
 
@@ -32,7 +43,7 @@ Runs the test suite for a Python service.
 
 **Outputs:** none.
 
-A caller pinning `@v1` and passing only `python-version` behaves exactly as
+A caller on `@v1.1` or later that passes only `python-version` behaves exactly as
 before `v1.1`; the new inputs are additive and default to off.
 
 ## `build-image.yml`
@@ -41,15 +52,23 @@ Builds a container image, pushes it to GHCR, signs it keylessly with cosign,
 and reports the digest.
 
 **Inputs**
-- `image-name` (required) — for example `ghcr.io/<org>/<service>`
+- `image-name` (required): must be `ghcr.io/redcell-io-org/<repo>`, where `<repo>` is **the calling repository's own name** (for example `ghcr.io/redcell-io-org/redcell-io-demo-service`). From `v1.2`, gates 1 and 2 derive the expected caller repository from this name and fail otherwise.
 - `runs-on` (default `ubuntu-latest`)
 
 **Secrets:** none (uses the job's built-in `GITHUB_TOKEN`).
+
+**Permissions the caller must grant this job:** `contents: read`,
+`packages: write` (push to GHCR) and `id-token: write` (the short-lived OIDC
+identity used for keyless signing). Without `id-token: write`, signing fails.
 
 **Outputs**
 - `digest` — the image digest, `sha256:<64 hex>`. The image is tagged with
   the full commit SHA for people to read, but every deployment should refer
   to it by digest.
+
+**Gate 1 — verify right after signing.** As soon as the image is signed,
+this workflow runs `cosign verify` against it with the policy below, so a
+signing or configuration fault is caught immediately, in the same run.
 
 ## `promote-dev.yml`
 
@@ -67,6 +86,23 @@ for one service and environment.
 - `GITOPS_TOKEN` (required) — a token with contents and pull-requests write
   access on the target GitOps repo, scoped to that repo only.
 
+**Permissions the caller must grant this job:** `contents: read` and
+`packages: read`. `packages: read` lets the job log in to GHCR (with the
+run's own `GITHUB_TOKEN`, not `GITOPS_TOKEN`) to verify the image's
+signature, which works even on a brand-new service whose package is still
+private.
+
+**Gate 2 — verify before any gitops edit.** Before touching the gitops
+repository, this workflow installs cosign and runs `cosign verify` against
+`image-name@digest` with the policy below. If verification fails, nothing
+is pushed and no pull request is opened.
+
+**Onboarding check.** After checking out the gitops repository, if
+`services/<service>/overlays/<environment>` does not exist, the workflow
+fails clearly instead of creating anything, with an error naming the
+missing overlay and pointing at
+the platform team's service onboarding procedure (add the service to the gitops repository with its first verified digest).
+
 **Outputs:** none. The result is a pull request:
 - branch: `promote/<service>-<environment>-<run id>-<run attempt>`
 - title: `promote <service> to <environment>: <digest>`
@@ -74,6 +110,47 @@ for one service and environment.
 - scope: exactly one file, the target overlay's `kustomization.yaml`
 
 A human reviews and merges that pull request; this workflow never merges.
+
+## The image verification policy
+
+`build-image.yml` (gate 1) and `promote-dev.yml` (gate 2) both run the same
+`cosign verify` policy, written directly in each workflow (never taken from
+a caller input, so a caller can't weaken it):
+
+- issuer: `https://token.actions.githubusercontent.com`
+- signer identity (anchored regexp):
+  `^https://github\.com/redcell-io-org/redcell-io-platform-workflows/\.github/workflows/build-image\.yml@refs/tags/v[0-9]+(\.[0-9]+)*$`
+- caller repository: `redcell-io-org/<repo>`, derived from the image name
+  `ghcr.io/redcell-io-org/<repo>`
+
+This proves the image was built by this shared build workflow, at a
+released tag, for that specific service. The same policy also runs as gate
+3, inside `redcell-io-gitops`'s `validate.yml`, in its required
+`kustomize-build` check, so no gitops change can merge an unverified image.
+
+The identity is this repository's `build-image.yml` (not the caller's
+workflow) because Sigstore builds the certificate identity from the OIDC
+`job_workflow_ref` claim, which names the called reusable workflow. The
+caller is checked separately through the `repository` claim
+(`--certificate-github-workflow-repository`).
+
+## Pinning
+
+Every third-party action (`actions/checkout`, `actions/setup-python`,
+`docker/setup-buildx-action`, `docker/login-action`,
+`docker/build-push-action`, `sigstore/cosign-installer`) is pinned to a
+40-character commit SHA, resolved from that action's current major release
+in its official repository, with a `# vX.Y.Z` comment for people to read.
+`cosign` itself is pinned through the installer's `cosign-release` input.
+This repo's own workflows are versioned with immutable tags (`v1`, `v1.1`,
+`v1.2`, ...) instead, protected by a tag ruleset that blocks moving or deleting `v*` tags.
+
+## Dependabot
+
+`.github/dependabot.yml` checks the `github-actions` ecosystem weekly and
+opens one grouped pull request for all updated actions. Its PRs follow this
+repo's normal ruleset (one approval from someone other than the last
+pusher).
 
 ## `self-test.yml`
 
