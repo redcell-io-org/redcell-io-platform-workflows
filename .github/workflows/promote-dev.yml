@@ -47,12 +47,27 @@ jobs:
     outputs:
       service: ${{ steps.resolve.outputs.service }}
       image-name: ${{ steps.resolve.outputs.image-name }}
+      repo: ${{ steps.resolve.outputs.repo }}
     steps:
+      - name: Validate the environment input
+        # Checked here, in the first job, before anything else runs or is
+        # written, regardless of which environment ends up being promoted.
+        env:
+          INPUT_ENVIRONMENT: ${{ inputs.environment }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$INPUT_ENVIRONMENT" =~ ^(dev|staging|prod)$ ]]; then
+            echo "::error::environment '${INPUT_ENVIRONMENT}' is not one of dev, staging, prod"
+            exit 1
+          fi
       - name: Derive and validate names
-        # Explicit inputs always win, so an existing caller (e.g.
-        # redcell-io-demo-service, which passes both inputs explicitly)
-        # behaves exactly as before v1.3. The derived service name is
-        # validated here, before the promote job runs any step, so an
+        # Explicit inputs always win over derived ones, but the service name
+        # is validated either way (C1): it flows into gitops paths and,
+        # later, Kubernetes namespaces, so an explicit value that doesn't
+        # match the same rule is just as unsafe as a derived one. An
+        # existing caller that already passes a conforming `service` (e.g.
+        # redcell-io-demo-service, which passes "demo") is unaffected. The
+        # check runs here, before the promote job runs any step, so an
         # invalid name stops the run before any gitops write.
         id: resolve
         env:
@@ -80,7 +95,7 @@ jobs:
           fi
 
           if ! [[ "$service" =~ ^[a-z][a-z0-9-]*[a-z0-9]$ ]]; then
-            echo "::error::derived service name '${service}' does not match ^[a-z][a-z0-9-]*[a-z0-9]\$ (pass an explicit 'service' input to override it)"
+            echo "::error::service name '${service}' does not match ^[a-z][a-z0-9-]*[a-z0-9]\$ (checked whether it was passed explicitly or derived from the repository name)"
             exit 1
           fi
           # 63 - len("-staging"), the longest environment suffix (D-003: dev
@@ -89,12 +104,13 @@ jobs:
           # the one being promoted right now.
           max_len=55
           if [ "${#service}" -gt "$max_len" ]; then
-            echo "::error::derived service name '${service}' is ${#service} characters; '${service}-staging' would exceed the 63-character namespace limit"
+            echo "::error::service name '${service}' is ${#service} characters; '${service}-staging' would exceed the 63-character namespace limit"
             exit 1
           fi
 
           echo "service=${service}" >> "$GITHUB_OUTPUT"
           echo "image-name=${image_name}" >> "$GITHUB_OUTPUT"
+          echo "repo=${lower_repo}" >> "$GITHUB_OUTPUT"
 
   promote:
     name: promote
@@ -177,6 +193,30 @@ jobs:
             exit 1
           fi
           echo "onboard=true" >> "$GITHUB_OUTPUT"
+      - name: Check for an existing onboarding pull request
+        # Before writing anything (F1): a previous run may already have
+        # opened an onboarding PR for this service that is still open and
+        # unmerged, in which case there is nothing new to do. headRefName
+        # and url come from `gh`'s own JSON output, not from an expression
+        # built in this script, and the service name is compared with jq's
+        # --arg so it is never interpolated into the filter text.
+        id: existing-pr
+        if: steps.check.outputs.onboard == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITOPS_TOKEN }}
+          GITOPS_REPO: ${{ inputs.gitops-repo }}
+          SERVICE: ${{ needs.resolve.outputs.service }}
+        run: |
+          set -euo pipefail
+          prefix="onboard/${SERVICE}-dev-"
+          url="$(gh pr list --repo "$GITOPS_REPO" --state open --json headRefName,url \
+            | jq -r --arg prefix "$prefix" '[.[] | select(.headRefName | startswith($prefix))][0].url // empty')"
+          if [ -n "$url" ]; then
+            echo "::notice::an onboarding pull request for ${SERVICE} is already open: ${url}"
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
       - name: Check kustomize is available
         # Fails clearly if the runner image ever drops the bundled CLI (D-007),
         # instead of the next step failing with a confusing "command not found".
@@ -223,22 +263,38 @@ jobs:
 
       # --- new service: onboard from the gitops template instead of failing ---
       - name: Create service folder from the template
-        if: steps.check.outputs.onboard == 'true'
+        if: steps.check.outputs.onboard == 'true' && steps.existing-pr.outputs.exists != 'true'
         env:
           SERVICE: ${{ needs.resolve.outputs.service }}
-          REPOSITORY: ${{ github.repository }}
+          REPO: ${{ needs.resolve.outputs.repo }}
         run: |
           set -euo pipefail
-          repo="${REPOSITORY##*/}"
           mkdir -p "services/${SERVICE}"
           cp -r templates/service/base "services/${SERVICE}/base"
           mkdir -p "services/${SERVICE}/overlays"
           cp -r templates/service/overlays/dev "services/${SERVICE}/overlays/dev"
-          grep -rl -e '__SERVICE__' -e '__REPO__' "services/${SERVICE}" | while IFS= read -r f; do
-            sed -i "s/__SERVICE__/${SERVICE}/g; s/__REPO__/${repo}/g" "$f"
-          done
+
+          # grep -rl exits 1 (no match, tolerated here) or 2 (a real error,
+          # which must still fail the step) under `set -e`/pipefail; a
+          # pipe into `while read` would hide that exit status, so collect
+          # matches into a file first (C2). $RUNNER_TEMP is the runner's own
+          # per-job temp directory, not a fixed path.
+          match_file="$(mktemp "${RUNNER_TEMP}/placeholders.XXXXXX")"
+          set +e
+          grep -rl -e '__SERVICE__' -e '__REPO__' "services/${SERVICE}" > "$match_file"
+          grep_status=$?
+          set -e
+          if [ "$grep_status" -gt 1 ]; then
+            echo "::error::grep failed while scanning services/${SERVICE} for placeholders"
+            rm -f "$match_file"
+            exit 1
+          fi
+          while IFS= read -r f; do
+            sed -i "s/__SERVICE__/${SERVICE}/g; s/__REPO__/${REPO}/g" "$f"
+          done < "$match_file"
+          rm -f "$match_file"
       - name: Pin the onboarding digest
-        if: steps.check.outputs.onboard == 'true'
+        if: steps.check.outputs.onboard == 'true' && steps.existing-pr.outputs.exists != 'true'
         working-directory: services/${{ needs.resolve.outputs.service }}/overlays/dev
         env:
           IMAGE_NAME: ${{ needs.resolve.outputs.image-name }}
@@ -246,7 +302,7 @@ jobs:
         run: |
           kustomize edit set image "app=${IMAGE_NAME}@${DIGEST}"
       - name: Open onboarding pull request
-        if: steps.check.outputs.onboard == 'true'
+        if: steps.check.outputs.onboard == 'true' && steps.existing-pr.outputs.exists != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITOPS_TOKEN }}
           SERVICE: ${{ needs.resolve.outputs.service }}

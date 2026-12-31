@@ -21,7 +21,7 @@ pick up changes by bumping the tag they pin.
 | `v1` | `ci-python`, `build-image` (build, push, keyless sign, SBOM and provenance), `promote-dev` | — |
 | `v1.1` | `ci-python`: optional `requirements-file` (pip cache) and `lint-command`; concurrency per Python version; this repo's `self-test` | none (new inputs default to off) |
 | `v1.2` | image signature verification after signing (gate 1) and before promotion (gate 2); third-party actions pinned to commit SHAs; cosign version pinned; Dependabot | grant `packages: read` to the job calling `promote-dev.yml`; `image-name` must be `ghcr.io/redcell-io-org/<your repo>`; call by release tag |
-| `v1.3` | `image-name` (`build-image.yml`, `promote-dev.yml`) and `service` (`promote-dev.yml`) become optional, derived from the calling repository when empty; `build-image.yml` adds the OCI source label; `promote-dev.yml` onboards a new service onto `dev` automatically from the gitops repo's `templates/service/`, instead of only failing | none — existing callers that already pass `service` and `image-name` explicitly (e.g. `redcell-io-demo-service`) behave exactly as on `v1.2` |
+| `v1.3` | `image-name` (`build-image.yml`, `promote-dev.yml`) and `service` (`promote-dev.yml`) become optional, derived from the calling repository when empty; `build-image.yml` adds the OCI source label; `promote-dev.yml` onboards a new service onto `dev` automatically from the gitops repo's `templates/service/`, instead of only failing | an explicit `service` must now also match `^[a-z][a-z0-9-]*[a-z0-9]$` and be at most 55 characters (the same rule applied to a derived name, since the name flows into gitops paths and, later, Kubernetes namespaces) — `redcell-io-demo-service`, which passes `service: demo`, already satisfies this |
 
 Use the latest release (`v1.3`) for new services.
 
@@ -110,18 +110,20 @@ run's own `GITHUB_TOKEN`, not `GITOPS_TOKEN`) to verify the image's
 signature, which works even on a brand-new service whose package is still
 private.
 
-**Name resolution (`v1.3`).** A small `resolve` job runs first: it derives
-the names above when empty, and validates the resolved `service` name
-against `^[a-z][a-z0-9-]*[a-z0-9]$` with a length limit that keeps
-`<service>-staging` within the 63-character Kubernetes name limit (checked
-regardless of the `environment` being promoted right now, so a name that
-passes today keeps working once staging and prod exist). An invalid name
-stops the run here, before the `promote` job starts and before anything is
-checked out or written. `resolve`'s outputs feed both the `promote` job's
-`concurrency` group and its steps — job-level `concurrency` is evaluated
-before any step runs, so it cannot read a step output directly; this is
-why name resolution has to happen in an earlier job rather than a step of
-`promote` itself.
+**Name resolution (`v1.3`).** A small `resolve` job runs first: it checks
+that `environment` is one of `dev`, `staging` or `prod`; derives the names
+above when empty; and validates the `service` name — whether it was passed
+explicitly or derived — against `^[a-z][a-z0-9-]*[a-z0-9]$` with a length
+limit that keeps `<service>-staging` within the 63-character Kubernetes
+name limit (checked regardless of the `environment` being promoted right
+now, so a name that passes today keeps working once staging and prod
+exist). An invalid `environment` or `service` stops the run here, before
+the `promote` job starts and before anything is checked out or written.
+`resolve`'s outputs (`service`, `image-name`, and `repo`, the lowercased
+calling repository name) feed both the `promote` job's `concurrency` group
+and its steps — job-level `concurrency` is evaluated before any step runs,
+so it cannot read a step output directly; this is why name resolution has
+to happen in an earlier job rather than a step of `promote` itself.
 
 **Gate 2 — verify before any gitops edit.** Before touching the gitops
 repository, this workflow installs cosign and runs `cosign verify` against
@@ -129,7 +131,13 @@ repository, this workflow installs cosign and runs `cosign verify` against
 is pushed and no pull request is opened.
 
 **Onboarding (`v1.3`).** After checking out the gitops repository, if
-`services/<service>/overlays/<environment>` does not exist:
+`services/<service>/overlays/<environment>` does not exist, the workflow
+first checks (using `GITOPS_TOKEN`) whether an open pull request already
+exists in the gitops repo with a head branch starting with
+`onboard/<service>-dev-`. If one does, it prints that pull request's URL
+as a notice and finishes successfully without writing anything else —
+onboarding never opens two PRs for the same service while one is still
+pending review. Otherwise:
 - **`environment` is `dev` and `templates/service/{base,overlays/dev}`
   exist in the gitops repo:** the workflow copies the template into
   `services/<service>/`, replaces the `__SERVICE__` and `__REPO__`
