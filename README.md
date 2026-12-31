@@ -21,8 +21,9 @@ pick up changes by bumping the tag they pin.
 | `v1` | `ci-python`, `build-image` (build, push, keyless sign, SBOM and provenance), `promote-dev` | — |
 | `v1.1` | `ci-python`: optional `requirements-file` (pip cache) and `lint-command`; concurrency per Python version; this repo's `self-test` | none (new inputs default to off) |
 | `v1.2` | image signature verification after signing (gate 1) and before promotion (gate 2); third-party actions pinned to commit SHAs; cosign version pinned; Dependabot | grant `packages: read` to the job calling `promote-dev.yml`; `image-name` must be `ghcr.io/redcell-io-org/<your repo>`; call by release tag |
+| `v1.3` | `image-name` (`build-image.yml`, `promote-dev.yml`) and `service` (`promote-dev.yml`) become optional, derived from the calling repository when empty; `build-image.yml` adds the OCI source label; `promote-dev.yml` onboards a new service onto `dev` automatically from the gitops repo's `templates/service/`, instead of only failing | an explicit `service` must now also match `^[a-z][a-z0-9-]*[a-z0-9]$` and be at most 55 characters (the same rule applied to a derived name, since the name flows into gitops paths and, later, Kubernetes namespaces) — `redcell-io-demo-service`, which passes `service: demo`, already satisfies this |
 
-Use the latest release (`v1.2`) for new services.
+Use the latest release (`v1.3`) for new services.
 
 ## `ci-python.yml`
 
@@ -52,7 +53,17 @@ Builds a container image, pushes it to GHCR, signs it keylessly with cosign,
 and reports the digest.
 
 **Inputs**
-- `image-name` (required): must be `ghcr.io/redcell-io-org/<repo>`, where `<repo>` is **the calling repository's own name** (for example `ghcr.io/redcell-io-org/redcell-io-demo-service`). From `v1.2`, gates 1 and 2 derive the expected caller repository from this name and fail otherwise.
+- `image-name` (default `""`, optional from `v1.3`): must be
+  `ghcr.io/redcell-io-org/<repo>`, where `<repo>` is **the calling
+  repository's own name** (for example
+  `ghcr.io/redcell-io-org/redcell-io-demo-service`). From `v1.2`, gates 1
+  and 2 derive the expected caller repository from this name and fail
+  otherwise. **From `v1.3`:** when left empty, it's derived as
+  `ghcr.io/<owner>/<repo>` (lowercased) from the calling repository. An
+  explicit value is kept for compatibility, but must equal that derived
+  value; a mismatch fails immediately with a clear error instead of later
+  at gate 1. An existing caller that already passes the matching value is
+  unaffected.
 - `runs-on` (default `ubuntu-latest`)
 
 **Secrets:** none (uses the job's built-in `GITHUB_TOKEN`).
@@ -70,14 +81,26 @@ identity used for keyless signing). Without `id-token: write`, signing fails.
 this workflow runs `cosign verify` against it with the policy below, so a
 signing or configuration fault is caught immediately, in the same run.
 
+**OCI source label (`v1.3`).** Every build adds
+`org.opencontainers.image.source=https://github.com/<owner>/<repo>` to the
+image (the `docker/build-push-action@v7.4.0` `labels` input), so the image
+links back to the repository that built it.
+
 ## `promote-dev.yml`
 
 Opens a pull request against a GitOps repository that sets the image digest
 for one service and environment.
 
 **Inputs**
-- `service` (required)
-- `image-name` (required)
+- `service` (default `""`, optional from `v1.3`) — when empty, derived as
+  the calling repository's name without the `redcell-io-` prefix (for
+  example `redcell-io-demo-service` derives `demo`). An explicit value
+  always wins.
+- `image-name` (default `""`, optional from `v1.3`) — when empty, derived
+  as `ghcr.io/<owner>/<repo>` (lowercased) from the calling repository. An
+  explicit value is kept for compatibility, but must equal that derived
+  value; a mismatch fails immediately in `resolve` with a clear error
+  instead of later at gate 2.
 - `digest` (required)
 - `gitops-repo` (required) — for example `<org>/<gitops-repo>`
 - `environment` (default `dev`)
@@ -92,16 +115,48 @@ run's own `GITHUB_TOKEN`, not `GITOPS_TOKEN`) to verify the image's
 signature, which works even on a brand-new service whose package is still
 private.
 
+**Name resolution (`v1.3`).** A small `resolve` job runs first: it checks
+that `environment` is one of `dev`, `staging` or `prod`; derives the names
+above when empty; and validates the `service` name — whether it was passed
+explicitly or derived — against `^[a-z][a-z0-9-]*[a-z0-9]$` with a length
+limit that keeps `<service>-staging` within the 63-character Kubernetes
+name limit (checked regardless of the `environment` being promoted right
+now, so a name that passes today keeps working once staging and prod
+exist). An invalid `environment` or `service` stops the run here, before
+the `promote` job starts and before anything is checked out or written.
+`resolve`'s outputs (`service`, `image-name`, and `repo`, the lowercased
+calling repository name) feed both the `promote` job's `concurrency` group
+and its steps — job-level `concurrency` is evaluated before any step runs,
+so it cannot read a step output directly; this is why name resolution has
+to happen in an earlier job rather than a step of `promote` itself.
+
 **Gate 2 — verify before any gitops edit.** Before touching the gitops
 repository, this workflow installs cosign and runs `cosign verify` against
 `image-name@digest` with the policy below. If verification fails, nothing
 is pushed and no pull request is opened.
 
-**Onboarding check.** After checking out the gitops repository, if
+**Onboarding (`v1.3`).** After checking out the gitops repository, if
 `services/<service>/overlays/<environment>` does not exist, the workflow
-fails clearly instead of creating anything, with an error naming the
-missing overlay and pointing at
-the platform team's service onboarding procedure (add the service to the gitops repository with its first verified digest).
+first checks (using `GITOPS_TOKEN`) whether an open pull request already
+exists in the gitops repo with a head branch starting with
+`onboard/<service>-dev-`. If one does, it prints that pull request's URL
+as a notice and finishes successfully without writing anything else —
+onboarding never opens two PRs for the same service while one is still
+pending review. Otherwise:
+- **`environment` is `dev` and `templates/service/{base,overlays/dev}`
+  exist in the gitops repo:** the workflow copies the template into
+  `services/<service>/`, replaces the `__SERVICE__` and `__REPO__`
+  placeholders, pins `overlays/dev`'s image to the verified digest, and
+  opens an **onboarding pull request** (branch
+  `onboard/<service>-dev-<run id>-<run attempt>`, title
+  `onboard <service> to dev: <digest>`) instead of failing.
+- **Otherwise** (a non-dev environment, or the template is missing or
+  incomplete): the workflow fails clearly, with an error naming the
+  missing overlay and pointing at the platform team's service onboarding
+  procedure, exactly as before `v1.3`.
+
+If the overlay already exists, the behaviour is the unchanged one-line
+promotion below.
 
 **Outputs:** none. The result is a pull request:
 - branch: `promote/<service>-<environment>-<run id>-<run attempt>`

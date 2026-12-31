@@ -6,7 +6,14 @@ on:
     inputs:
       image-name:
         type: string
-        required: true          # e.g. ghcr.io/redcell-io-org/redcell-io-demo-service
+        required: false
+        default: ""              # when empty, derived from the caller repository:
+                                  # ghcr.io/<owner>/<repo>, lowercased (v1.3). An
+                                  # explicit value is kept for compatibility but
+                                  # must equal the derived one, e.g.
+                                  # ghcr.io/redcell-io-org/redcell-io-demo-service;
+                                  # a mismatch fails fast here instead of later
+                                  # at gate 1's signature check (D-014).
       runs-on:
         type: string
         default: "ubuntu-latest"
@@ -30,6 +37,30 @@ jobs:
       digest: ${{ steps.push.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Resolve image name
+        # Derives ghcr.io/<owner>/<repo> (lowercased) from the caller's own
+        # repository when image-name is empty (v1.3). An explicit input must
+        # equal that derived value (checked here, so a mismatch fails fast
+        # with a clear message instead of a cryptic cosign error at gate 1).
+        # An existing caller that already passes the matching value (e.g.
+        # redcell-io-demo-service) is unaffected.
+        id: resolve
+        env:
+          INPUT_IMAGE_NAME: ${{ inputs.image-name }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          derived_image_name="ghcr.io/$(echo "$REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          if [ -n "$INPUT_IMAGE_NAME" ]; then
+            if [ "$INPUT_IMAGE_NAME" != "$derived_image_name" ]; then
+              echo "::error::image-name '${INPUT_IMAGE_NAME}' must be ghcr.io/<owner>/<repo> for this repository (${derived_image_name}); images are named after the repository that builds them, which the signature check enforces (D-014)"
+              exit 1
+            fi
+            image_name="$INPUT_IMAGE_NAME"
+          else
+            image_name="$derived_image_name"
+          fi
+          echo "image-name=${image_name}" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -41,7 +72,9 @@ jobs:
         with:
           context: .
           push: true
-          tags: ${{ inputs.image-name }}:${{ github.sha }}
+          tags: ${{ steps.resolve.outputs.image-name }}:${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
           provenance: true
@@ -51,7 +84,7 @@ jobs:
           cosign-release: 'v3.1.7'
       - name: Sign image by digest
         env:
-          IMAGE_NAME: ${{ inputs.image-name }}
+          IMAGE_NAME: ${{ steps.resolve.outputs.image-name }}
           DIGEST: ${{ steps.push.outputs.digest }}
         run: cosign sign --yes "${IMAGE_NAME}@${DIGEST}"
       - name: Verify signature (gate 1 - self-check right after signing)
@@ -59,7 +92,7 @@ jobs:
         # build-image.yml, promote-dev.yml and gitops' validate.yml, and are
         # never taken from a caller input, so a caller cannot weaken them.
         env:
-          IMAGE_NAME: ${{ inputs.image-name }}
+          IMAGE_NAME: ${{ steps.resolve.outputs.image-name }}
           DIGEST: ${{ steps.push.outputs.digest }}
           COSIGN_OIDC_ISSUER: https://token.actions.githubusercontent.com
           COSIGN_IDENTITY_REGEXP: '^https://github\.com/redcell-io-org/redcell-io-platform-workflows/\.github/workflows/build-image\.yml@refs/tags/v[0-9]+(\.[0-9]+)*$'

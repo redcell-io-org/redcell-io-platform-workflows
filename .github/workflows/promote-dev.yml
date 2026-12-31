@@ -1,6 +1,13 @@
 # Promotion by pull request: update the image digest in the GitOps repo.
 # Needs a secret GITOPS_TOKEN (a fine-grained token or GitHub App token with
 # contents + pull-requests write on the gitops repo).
+#
+# v1.3: `service` and `image-name` are optional (derived from the caller's
+# own repository when empty). Job-level `concurrency` is evaluated before any
+# step runs and cannot read a step output, so the name has to be resolved in
+# an earlier job. The small `resolve` job below does that (and validates the
+# derived service name) and its outputs feed both `promote`'s concurrency
+# group and its steps. Nothing in `resolve` touches gitops or the registry.
 name: promote-dev
 
 on:
@@ -8,10 +15,18 @@ on:
     inputs:
       service:
         type: string
-        required: true
+        required: false
+        default: ""          # when empty, derived: caller repo name minus
+                              # the "redcell-io-" prefix (v1.3)
       image-name:
         type: string
-        required: true
+        required: false
+        default: ""          # when empty, derived: ghcr.io/<owner>/<repo>,
+                              # lowercased (v1.3). An explicit value is kept
+                              # for compatibility but must equal the derived
+                              # one; a mismatch fails fast in `resolve`
+                              # instead of later at gate 2's signature check
+                              # (D-014).
       digest:
         type: string
         required: true
@@ -29,7 +44,91 @@ permissions:
   contents: read
 
 jobs:
+  resolve:
+    name: resolve
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      service: ${{ steps.resolve.outputs.service }}
+      image-name: ${{ steps.resolve.outputs.image-name }}
+      repo: ${{ steps.resolve.outputs.repo }}
+    steps:
+      - name: Validate the environment input
+        # Checked here, in the first job, before anything else runs or is
+        # written, regardless of which environment ends up being promoted.
+        env:
+          INPUT_ENVIRONMENT: ${{ inputs.environment }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$INPUT_ENVIRONMENT" =~ ^(dev|staging|prod)$ ]]; then
+            echo "::error::environment '${INPUT_ENVIRONMENT}' is not one of dev, staging, prod"
+            exit 1
+          fi
+      - name: Derive and validate names
+        # Explicit inputs are checked, not just trusted (C1). `service` must
+        # match the namespace-safe pattern whether passed explicitly or
+        # derived. `image-name`, if passed explicitly, must equal the value
+        # derived from the caller repository: the verification policy below
+        # derives the expected caller repository from the image name, so a
+        # mismatched explicit name would only fail later at gate 2 with a
+        # cryptic cosign error. An existing caller that already passes
+        # conforming values (e.g. redcell-io-demo-service, which passes
+        # service "demo" and the matching image-name) is unaffected. Both
+        # checks run here, before the promote job runs any step, so an
+        # invalid name stops the run before any gitops write.
+        id: resolve
+        env:
+          INPUT_SERVICE: ${{ inputs.service }}
+          INPUT_IMAGE_NAME: ${{ inputs.image-name }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          owner="${REPOSITORY%%/*}"
+          repo="${REPOSITORY##*/}"
+          lower_owner="$(echo "$owner" | tr '[:upper:]' '[:lower:]')"
+          lower_repo="$(echo "$repo" | tr '[:upper:]' '[:lower:]')"
+
+          derived_image_name="ghcr.io/${lower_owner}/${lower_repo}"
+          if [ -n "$INPUT_IMAGE_NAME" ]; then
+            if [ "$INPUT_IMAGE_NAME" != "$derived_image_name" ]; then
+              echo "::error::image-name '${INPUT_IMAGE_NAME}' must be ghcr.io/<owner>/<repo> for this repository (${derived_image_name}); images are named after the repository that builds them, which the signature check enforces (D-014)"
+              exit 1
+            fi
+            image_name="$INPUT_IMAGE_NAME"
+          else
+            image_name="$derived_image_name"
+          fi
+
+          if [ -n "$INPUT_SERVICE" ]; then
+            service="$INPUT_SERVICE"
+          else
+            service="${lower_repo#redcell-io-}"
+          fi
+
+          if ! [[ "$service" =~ ^[a-z][a-z0-9-]*[a-z0-9]$ ]]; then
+            echo "::error::service name '${service}' does not match ^[a-z][a-z0-9-]*[a-z0-9]\$ (checked whether it was passed explicitly or derived from the repository name)"
+            exit 1
+          fi
+          # 63 - len("-staging"), the longest environment suffix (D-003: dev
+          # only today, staging and prod planned), so the name keeps working
+          # as a Kubernetes namespace/name in every environment, not only
+          # the one being promoted right now.
+          max_len=55
+          if [ "${#service}" -gt "$max_len" ]; then
+            echo "::error::service name '${service}' is ${#service} characters; '${service}-staging' would exceed the 63-character namespace limit"
+            exit 1
+          fi
+
+          {
+            echo "service=${service}"
+            echo "image-name=${image_name}"
+            echo "repo=${lower_repo}"
+          } >> "$GITHUB_OUTPUT"
+
   promote:
+    name: promote
+    needs: resolve
     runs-on: ubuntu-latest
     timeout-minutes: 10
     # Caller must grant packages: read too, so this job can log in to GHCR
@@ -40,8 +139,11 @@ jobs:
       packages: read
     # Queue promotions for the same service and environment instead of
     # letting two runs race to edit the same overlay file concurrently.
+    # The group key uses the resolved (not the raw input) service name, so
+    # an explicit and a derived input that resolve to the same service
+    # still queue together.
     concurrency:
-      group: promote-${{ inputs.service }}-${{ inputs.environment }}
+      group: promote-${{ needs.resolve.outputs.service }}-${{ inputs.environment }}
       cancel-in-progress: false
     steps:
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
@@ -58,7 +160,7 @@ jobs:
         # never taken from a caller input, so a caller cannot weaken them.
         # On failure, no gitops checkout, no push and no PR happen below.
         env:
-          IMAGE_NAME: ${{ inputs.image-name }}
+          IMAGE_NAME: ${{ needs.resolve.outputs.image-name }}
           DIGEST: ${{ inputs.digest }}
           COSIGN_OIDC_ISSUER: https://token.actions.githubusercontent.com
           COSIGN_IDENTITY_REGEXP: '^https://github\.com/redcell-io-org/redcell-io-platform-workflows/\.github/workflows/build-image\.yml@refs/tags/v[0-9]+(\.[0-9]+)*$'
@@ -79,32 +181,75 @@ jobs:
         with:
           repository: ${{ inputs.gitops-repo }}
           token: ${{ secrets.GITOPS_TOKEN }}
-      - name: Check the service is onboarded
+      - name: Determine onboarding status
+        # Existing overlay: today's one-line promotion, unchanged. Missing
+        # overlay on a non-dev environment, or missing overlay with no
+        # template to onboard from: fail clearly, as before v1.3. Missing
+        # overlay on dev with a template available: onboard instead of
+        # failing (architecture.md section 13.4).
+        id: check
         env:
-          SERVICE: ${{ inputs.service }}
+          SERVICE: ${{ needs.resolve.outputs.service }}
           ENVIRONMENT: ${{ inputs.environment }}
         run: |
           set -euo pipefail
           overlay="services/${SERVICE}/overlays/${ENVIRONMENT}"
-          if [ ! -d "$overlay" ]; then
+          if [ -d "$overlay" ]; then
+            echo "onboard=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$ENVIRONMENT" != "dev" ]; then
             echo "::error::overlay ${overlay} not found: onboard the service in redcell-io-gitops first (docs/runbooks/onboard-service.md)"
             exit 1
+          fi
+          if [ ! -d "templates/service/base" ] || [ ! -d "templates/service/overlays/dev" ]; then
+            echo "::error::overlay ${overlay} not found and templates/service is missing or incomplete: onboard the service in redcell-io-gitops first (docs/runbooks/onboard-service.md)"
+            exit 1
+          fi
+          echo "onboard=true" >> "$GITHUB_OUTPUT"
+      - name: Check for an existing onboarding pull request
+        # Before writing anything (F1): a previous run may already have
+        # opened an onboarding PR for this service that is still open and
+        # unmerged, in which case there is nothing new to do. headRefName
+        # and url come from `gh`'s own JSON output, not from an expression
+        # built in this script, and the service name is compared with jq's
+        # --arg so it is never interpolated into the filter text.
+        id: existing-pr
+        if: steps.check.outputs.onboard == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITOPS_TOKEN }}
+          GITOPS_REPO: ${{ inputs.gitops-repo }}
+          SERVICE: ${{ needs.resolve.outputs.service }}
+        run: |
+          set -euo pipefail
+          prefix="onboard/${SERVICE}-dev-"
+          url="$(gh pr list --repo "$GITOPS_REPO" --state open --json headRefName,url \
+            | jq -r --arg prefix "$prefix" '[.[] | select(.headRefName | startswith($prefix))][0].url // empty')"
+          if [ -n "$url" ]; then
+            echo "::notice::an onboarding pull request for ${SERVICE} is already open: ${url}"
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
       - name: Check kustomize is available
         # Fails clearly if the runner image ever drops the bundled CLI (D-007),
         # instead of the next step failing with a confusing "command not found".
         run: kustomize version
+
+      # --- existing service: the one-line promotion, byte-for-byte as before ---
       - name: Set image digest
-        working-directory: services/${{ inputs.service }}/overlays/${{ inputs.environment }}
+        if: steps.check.outputs.onboard == 'false'
+        working-directory: services/${{ needs.resolve.outputs.service }}/overlays/${{ inputs.environment }}
         env:
-          IMAGE_NAME: ${{ inputs.image-name }}
+          IMAGE_NAME: ${{ needs.resolve.outputs.image-name }}
           DIGEST: ${{ inputs.digest }}
         run: |
           kustomize edit set image "app=${IMAGE_NAME}@${DIGEST}"
       - name: Open pull request
+        if: steps.check.outputs.onboard == 'false'
         env:
           GH_TOKEN: ${{ secrets.GITOPS_TOKEN }}
-          SERVICE: ${{ inputs.service }}
+          SERVICE: ${{ needs.resolve.outputs.service }}
           ENVIRONMENT: ${{ inputs.environment }}
           DIGEST: ${{ inputs.digest }}
           # In a reusable workflow, github.sha, github.server_url, github.repository
@@ -128,4 +273,67 @@ jobs:
             --base main \
             --head "$branch" \
             --title "promote ${SERVICE} to ${ENVIRONMENT}: ${DIGEST}" \
+            --body "$body"
+
+      # --- new service: onboard from the gitops template instead of failing ---
+      - name: Create service folder from the template
+        if: steps.check.outputs.onboard == 'true' && steps.existing-pr.outputs.exists != 'true'
+        env:
+          SERVICE: ${{ needs.resolve.outputs.service }}
+          REPO: ${{ needs.resolve.outputs.repo }}
+        run: |
+          set -euo pipefail
+          mkdir -p "services/${SERVICE}"
+          cp -r templates/service/base "services/${SERVICE}/base"
+          mkdir -p "services/${SERVICE}/overlays"
+          cp -r templates/service/overlays/dev "services/${SERVICE}/overlays/dev"
+
+          # grep -rl exits 1 (no match, tolerated here) or 2 (a real error,
+          # which must still fail the step) under `set -e`/pipefail; a
+          # pipe into `while read` would hide that exit status, so collect
+          # matches into a file first (C2). $RUNNER_TEMP is the runner's own
+          # per-job temp directory, not a fixed path.
+          match_file="$(mktemp "${RUNNER_TEMP}/placeholders.XXXXXX")"
+          set +e
+          grep -rl -e '__SERVICE__' -e '__REPO__' "services/${SERVICE}" > "$match_file"
+          grep_status=$?
+          set -e
+          if [ "$grep_status" -gt 1 ]; then
+            echo "::error::grep failed while scanning services/${SERVICE} for placeholders"
+            rm -f "$match_file"
+            exit 1
+          fi
+          while IFS= read -r f; do
+            sed -i "s/__SERVICE__/${SERVICE}/g; s/__REPO__/${REPO}/g" "$f"
+          done < "$match_file"
+          rm -f "$match_file"
+      - name: Pin the onboarding digest
+        if: steps.check.outputs.onboard == 'true' && steps.existing-pr.outputs.exists != 'true'
+        working-directory: services/${{ needs.resolve.outputs.service }}/overlays/dev
+        env:
+          IMAGE_NAME: ${{ needs.resolve.outputs.image-name }}
+          DIGEST: ${{ inputs.digest }}
+        run: |
+          kustomize edit set image "app=${IMAGE_NAME}@${DIGEST}"
+      - name: Open onboarding pull request
+        if: steps.check.outputs.onboard == 'true' && steps.existing-pr.outputs.exists != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITOPS_TOKEN }}
+          SERVICE: ${{ needs.resolve.outputs.service }}
+          DIGEST: ${{ inputs.digest }}
+          SOURCE_SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          branch="onboard/${SERVICE}-dev-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          git config user.name  "promote-bot"
+          git config user.email "promote-bot@users.noreply.github.com"
+          git checkout -b "$branch"
+          git add -A
+          git commit -m "onboard ${SERVICE} to dev: ${DIGEST}"
+          git push origin "$branch"
+          body="Source commit: ${SOURCE_SHA}"$'\n'"Workflow run: ${RUN_URL}"
+          gh pr create \
+            --base main \
+            --head "$branch" \
+            --title "onboard ${SERVICE} to dev: ${DIGEST}" \
             --body "$body"
