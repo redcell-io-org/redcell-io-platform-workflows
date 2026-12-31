@@ -22,7 +22,11 @@ on:
         type: string
         required: false
         default: ""          # when empty, derived: ghcr.io/<owner>/<repo>,
-                              # lowercased (v1.3)
+                              # lowercased (v1.3). An explicit value is kept
+                              # for compatibility but must equal the derived
+                              # one; a mismatch fails fast in `resolve`
+                              # instead of later at gate 2's signature check
+                              # (D-014).
       digest:
         type: string
         required: true
@@ -61,13 +65,16 @@ jobs:
             exit 1
           fi
       - name: Derive and validate names
-        # Explicit inputs always win over derived ones, but the service name
-        # is validated either way (C1): it flows into gitops paths and,
-        # later, Kubernetes namespaces, so an explicit value that doesn't
-        # match the same rule is just as unsafe as a derived one. An
-        # existing caller that already passes a conforming `service` (e.g.
-        # redcell-io-demo-service, which passes "demo") is unaffected. The
-        # check runs here, before the promote job runs any step, so an
+        # Explicit inputs are checked, not just trusted (C1). `service` must
+        # match the namespace-safe pattern whether passed explicitly or
+        # derived. `image-name`, if passed explicitly, must equal the value
+        # derived from the caller repository: the verification policy below
+        # derives the expected caller repository from the image name, so a
+        # mismatched explicit name would only fail later at gate 2 with a
+        # cryptic cosign error. An existing caller that already passes
+        # conforming values (e.g. redcell-io-demo-service, which passes
+        # service "demo" and the matching image-name) is unaffected. Both
+        # checks run here, before the promote job runs any step, so an
         # invalid name stops the run before any gitops write.
         id: resolve
         env:
@@ -82,10 +89,15 @@ jobs:
           lower_owner="$(echo "$owner" | tr '[:upper:]' '[:lower:]')"
           lower_repo="$(echo "$repo" | tr '[:upper:]' '[:lower:]')"
 
+          derived_image_name="ghcr.io/${lower_owner}/${lower_repo}"
           if [ -n "$INPUT_IMAGE_NAME" ]; then
+            if [ "$INPUT_IMAGE_NAME" != "$derived_image_name" ]; then
+              echo "::error::image-name '${INPUT_IMAGE_NAME}' must be ghcr.io/<owner>/<repo> for this repository (${derived_image_name}); images are named after the repository that builds them, which the signature check enforces (D-014)"
+              exit 1
+            fi
             image_name="$INPUT_IMAGE_NAME"
           else
-            image_name="ghcr.io/${lower_owner}/${lower_repo}"
+            image_name="$derived_image_name"
           fi
 
           if [ -n "$INPUT_SERVICE" ]; then

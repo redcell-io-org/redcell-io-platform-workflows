@@ -60,7 +60,10 @@ and reports the digest.
   and 2 derive the expected caller repository from this name and fail
   otherwise. **From `v1.3`:** when left empty, it's derived as
   `ghcr.io/<owner>/<repo>` (lowercased) from the calling repository. An
-  explicit value always wins, so an existing caller is unaffected.
+  explicit value is kept for compatibility, but must equal that derived
+  value; a mismatch fails immediately with a clear error instead of later
+  at gate 1. An existing caller that already passes the matching value is
+  unaffected.
 - `runs-on` (default `ubuntu-latest`)
 
 **Secrets:** none (uses the job's built-in `GITHUB_TOKEN`).
@@ -95,7 +98,9 @@ for one service and environment.
   always wins.
 - `image-name` (default `""`, optional from `v1.3`) — when empty, derived
   as `ghcr.io/<owner>/<repo>` (lowercased) from the calling repository. An
-  explicit value always wins.
+  explicit value is kept for compatibility, but must equal that derived
+  value; a mismatch fails immediately in `resolve` with a clear error
+  instead of later at gate 2.
 - `digest` (required)
 - `gitops-repo` (required) — for example `<org>/<gitops-repo>`
 - `environment` (default `dev`)
