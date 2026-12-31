@@ -4,10 +4,10 @@ Reusable GitHub Actions workflows (`workflow_call`) shared by services in this
 organization. Each one does one job in the path from a merged commit to a
 running deployment: test, build and sign, promote.
 
-Callers pin a released tag, for example (pin a **release tag**, not a branch or a commit SHA: v1.2's signature checks only accept images built while calling a `v*` release tag):
+Callers pin a release tag, not a branch or a commit SHA. From `v1.2`, the signature checks only accept images built while calling a `v*` release tag. For example:
 
 ```yaml
-uses: redcell-io-org/redcell-io-platform-workflows/.github/workflows/ci-python.yml@v1.2
+uses: redcell-io-org/redcell-io-platform-workflows/.github/workflows/ci-python.yml@v1.3
 ```
 
 A released tag (`v1`, `v1.1`, `v1.2`, ...) is never moved or deleted (enforced by
@@ -136,24 +136,21 @@ repository, this workflow installs cosign and runs `cosign verify` against
 is pushed and no pull request is opened.
 
 **Onboarding (`v1.3`).** After checking out the gitops repository, if
-`services/<service>/overlays/<environment>` does not exist, the workflow
-first checks (using `GITOPS_TOKEN`) whether an open pull request already
-exists in the gitops repo with a head branch starting with
-`onboard/<service>-dev-`. If one does, it prints that pull request's URL
-as a notice and finishes successfully without writing anything else —
-onboarding never opens two PRs for the same service while one is still
-pending review. Otherwise:
-- **`environment` is `dev` and `templates/service/{base,overlays/dev}`
-  exist in the gitops repo:** the workflow copies the template into
-  `services/<service>/`, replaces the `__SERVICE__` and `__REPO__`
-  placeholders, pins `overlays/dev`'s image to the verified digest, and
-  opens an **onboarding pull request** (branch
+`services/<service>/overlays/<environment>` does not exist:
+- **`environment` isn't `dev`, or `templates/service/{base,overlays/dev}`
+  is missing or incomplete in the gitops repo:** the workflow fails clearly,
+  with an error naming the missing overlay and pointing at the platform
+  team's service onboarding procedure, exactly as before `v1.3`.
+- **Otherwise** it first checks (using `GITOPS_TOKEN`) whether an open pull
+  request already exists in the gitops repo with a head branch starting with
+  `onboard/<service>-dev-`. If one does, it prints that pull request's URL as
+  a notice and finishes successfully without writing anything, so onboarding
+  never opens two PRs for the same service while one is pending review. If
+  none does, it copies the template into `services/<service>/`, replaces the
+  `__SERVICE__` and `__REPO__` placeholders, pins `overlays/dev`'s image to
+  the verified digest, and opens an **onboarding pull request** (branch
   `onboard/<service>-dev-<run id>-<run attempt>`, title
   `onboard <service> to dev: <digest>`) instead of failing.
-- **Otherwise** (a non-dev environment, or the template is missing or
-  incomplete): the workflow fails clearly, with an error naming the
-  missing overlay and pointing at the platform team's service onboarding
-  procedure, exactly as before `v1.3`.
 
 If the overlay already exists, the workflow first checks that the overlay's
 current `images: name: app` `newName` equals the resolved `image-name` for
@@ -166,13 +163,15 @@ If the overlay is missing on `dev` but `services/<service>/` already exists
 (for example a previous onboarding that was only partly done by hand), the
 workflow fails clearly instead of copying the template into it, which would
 otherwise produce a nested `base/base` and other broken paths; onboard the
-service by hand instead (`docs/runbooks/onboard-service.md`).
+service by hand instead (the platform team's onboarding runbook).
 
 **Outputs:** none. The result is a pull request:
 - branch: `promote/<service>-<environment>-<run id>-<run attempt>`
 - title: `promote <service> to <environment>: <digest>`
 - body: the source commit SHA and the workflow run URL
 - scope: exactly one file, the target overlay's `kustomization.yaml`
+
+If the overlay already has this digest, the run ends successfully with no pull request.
 
 A human reviews and merges that pull request; this workflow never merges.
 
