@@ -235,6 +235,51 @@ jobs:
         # Fails clearly if the runner image ever drops the bundled CLI (D-007),
         # instead of the next step failing with a confusing "command not found".
         run: kustomize version
+      - name: Verify gitops ownership of the service (before any write)
+        # Cross-service takeover guard: the overlay's current `images:
+        # name: app` newName must already equal this caller's resolved
+        # image, or a caller could promote under a service name that
+        # gitops has wired to a different repository's image. Checked
+        # here, before `kustomize edit set image` below writes anything.
+        # Read-only parse of the overlay's own kustomization.yaml (not a
+        # rendered build, which could pick up unrelated patches); PyYAML
+        # pinned to the same version as gitops' validate.yml, no new
+        # runner dependency.
+        if: steps.check.outputs.onboard == 'false'
+        working-directory: services/${{ needs.resolve.outputs.service }}/overlays/${{ inputs.environment }}
+        env:
+          SERVICE: ${{ needs.resolve.outputs.service }}
+          IMAGE_NAME: ${{ needs.resolve.outputs.image-name }}
+        run: |
+          set -euo pipefail
+          pip install --quiet "PyYAML==6.0.2"
+          python3 - <<'PYEOF'
+          import os
+          import sys
+
+          import yaml
+
+          service = os.environ["SERVICE"]
+          image_name = os.environ["IMAGE_NAME"]
+
+          with open("kustomization.yaml") as f:
+              kustomization = yaml.safe_load(f) or {}
+
+          current_new_name = None
+          for image in kustomization.get("images", []) or []:
+              if image.get("name") == "app":
+                  current_new_name = image.get("newName")
+                  break
+
+          if current_new_name != image_name:
+              print(
+                  f"::error::service '{service}' in gitops belongs to "
+                  f"'{current_new_name}'; this repository builds "
+                  f"'{image_name}' and can't promote it. Use a different "
+                  "service name, or fix the overlay by a reviewed gitops PR."
+              )
+              sys.exit(1)
+          PYEOF
 
       # --- existing service: the one-line promotion, byte-for-byte as before ---
       - name: Set image digest
@@ -283,6 +328,10 @@ jobs:
           REPO: ${{ needs.resolve.outputs.repo }}
         run: |
           set -euo pipefail
+          if [ -d "services/${SERVICE}" ]; then
+            echo "::error::services/${SERVICE}/ exists without overlays/dev: onboard it by hand (docs/runbooks/onboard-service.md)"
+            exit 1
+          fi
           mkdir -p "services/${SERVICE}"
           cp -r templates/service/base "services/${SERVICE}/base"
           mkdir -p "services/${SERVICE}/overlays"

@@ -155,8 +155,18 @@ pending review. Otherwise:
   missing overlay and pointing at the platform team's service onboarding
   procedure, exactly as before `v1.3`.
 
-If the overlay already exists, the behaviour is the unchanged one-line
-promotion below.
+If the overlay already exists, the workflow first checks that the overlay's
+current `images: name: app` `newName` equals the resolved `image-name` for
+this caller. If it doesn't, the service name in gitops already belongs to a
+different repository's image, and the run fails with a clear error instead
+of silently repointing another service's deployment at this caller's image.
+Otherwise the behaviour is the unchanged one-line promotion below.
+
+If the overlay is missing on `dev` but `services/<service>/` already exists
+(for example a previous onboarding that was only partly done by hand), the
+workflow fails clearly instead of copying the template into it, which would
+otherwise produce a nested `base/base` and other broken paths; onboard the
+service by hand instead (`docs/runbooks/onboard-service.md`).
 
 **Outputs:** none. The result is a pull request:
 - branch: `promote/<service>-<environment>-<run id>-<run attempt>`
