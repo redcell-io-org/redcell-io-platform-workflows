@@ -120,9 +120,11 @@ jobs:
             exit 1
           fi
 
-          echo "service=${service}" >> "$GITHUB_OUTPUT"
-          echo "image-name=${image_name}" >> "$GITHUB_OUTPUT"
-          echo "repo=${lower_repo}" >> "$GITHUB_OUTPUT"
+          {
+            echo "service=${service}"
+            echo "image-name=${image_name}"
+            echo "repo=${lower_repo}"
+          } >> "$GITHUB_OUTPUT"
 
   promote:
     name: promote
